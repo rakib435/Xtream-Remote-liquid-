@@ -1,0 +1,372 @@
+name: Build APK from ZIP
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'Optional .zip filename in repo (blank = auto-pick latest Android .zip)'
+        required: false
+        type: string
+
+concurrency:
+  group: apk-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Auto-detect and extract latest Android ZIP
+        id: locate
+        shell: bash
+        env:
+          REQUESTED_ZIP: ${{ inputs.zip_file }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import zipfile
+
+          WORKSPACE = os.getcwd()
+          EXTRACT_ROOT = os.path.join(WORKSPACE, "_extracted")
+          REQUESTED = os.environ.get("REQUESTED_ZIP", "").strip()
+          GITHUB_OUTPUT = os.environ.get("GITHUB_OUTPUT", "")
+
+          def write_output(key, value):
+              if GITHUB_OUTPUT:
+                  with open(GITHUB_OUTPUT, "a", encoding="utf-8") as out:
+                      out.write(f"{key}={value}\n")
+              print(f"[output] {key}={value}")
+
+          def git_commit_time(rel_path):
+              try:
+                  res = subprocess.run(
+                      ["git", "log", "-1", "--format=%ct", "--", rel_path],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  val = res.stdout.strip()
+                  if val.isdigit():
+                      return int(val)
+              except OSError:
+                  pass
+              return int(os.path.getmtime(rel_path))
+
+          def is_ignored_rel(rel_path):
+              norm = rel_path.replace("\\", "/")
+              parts = [p for p in norm.split("/") if p and p != "."]
+              return any(p in (".git", "_extracted", "__MACOSX") for p in parts)
+
+          def normalize_zip_entry(name):
+              norm = name.replace("\\", "/").lstrip("/")
+              parts = [p for p in norm.split("/") if p and p != "."]
+              if not parts or parts[0] == "__MACOSX" or parts[-1] == ".DS_Store":
+                  return None
+              if any(p == ".." for p in parts):
+                  return None
+              return "/".join(parts)
+
+          def is_android_zip(zip_path):
+              try:
+                  with zipfile.ZipFile(zip_path, "r") as zf:
+                      for info in zf.infolist():
+                          if info.is_dir():
+                              continue
+                          norm = normalize_zip_entry(info.filename)
+                          if not norm:
+                              continue
+                          base = norm.rsplit("/", 1)[-1]
+                          if base in ("settings.gradle", "settings.gradle.kts"):
+                              return True
+              except zipfile.BadZipFile:
+                  print(f"::warning::Skipping invalid/corrupted zip: {zip_path}")
+              return False
+
+          def safe_extract(zip_path, dest_dir):
+              if os.path.exists(dest_dir):
+                  shutil.rmtree(dest_dir)
+              os.makedirs(dest_dir, exist_ok=True)
+              abs_dest = os.path.abspath(dest_dir)
+              extracted = 0
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  for info in zf.infolist():
+                      if info.is_dir():
+                          continue
+                      norm = normalize_zip_entry(info.filename)
+                      if not norm:
+                          continue
+                      target = os.path.abspath(os.path.join(abs_dest, norm))
+                      if not target.startswith(abs_dest + os.sep):
+                          continue
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info, "r") as src, open(target, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      # Preserve Unix executable bit (e.g. gradlew)
+                      unix_mode = (info.external_attr >> 16) & 0o777
+                      if unix_mode & 0o111:
+                          os.chmod(target, unix_mode)
+                      extracted += 1
+              print(f"Extracted {extracted} files from {zip_path} -> {dest_dir}")
+
+          def find_settings_root(search_root, max_depth=4):
+              candidates = []
+              base_depth = search_root.rstrip(os.sep).count(os.sep)
+              for root, dirs, files in os.walk(search_root):
+                  dirs[:] = [d for d in sorted(dirs) if d not in (".git", "_extracted", "__MACOSX")]
+                  depth = root.rstrip(os.sep).count(os.sep) - base_depth
+                  if depth > max_depth:
+                      dirs[:] = []
+                      continue
+                  if "settings.gradle" in files or "settings.gradle.kts" in files:
+                      candidates.append((depth, root))
+              if not candidates:
+                  return None
+              candidates.sort(key=lambda item: (item[0], item[1]))
+              return candidates[0][1]
+
+          def sanitize_name(raw):
+              cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-.")
+              return cleaned or "app-debug"
+
+          def detect_apk_name(project_dir, zip_path):
+              if zip_path:
+                  stem = os.path.splitext(os.path.basename(zip_path))[0]
+                  return sanitize_name(stem)
+              for sname in ("settings.gradle", "settings.gradle.kts"):
+                  sp = os.path.join(project_dir, sname)
+                  if os.path.isfile(sp):
+                      txt = open(sp, "r", encoding="utf-8", errors="ignore").read()
+                      m = re.search(r'rootProject\.name\s*=\s*["\']([^"\']+)["\']', txt)
+                      if m:
+                          return sanitize_name(m.group(1))
+              return "XtremeRemote"
+
+          def detect_sdk_versions(project_dir):
+              compile_sdk = 34
+              build_tools = None
+              for name in ("build.gradle", "build.gradle.kts"):
+                  gp = os.path.join(project_dir, "app", name)
+                  if os.path.isfile(gp):
+                      txt = open(gp, "r", encoding="utf-8", errors="ignore").read()
+                      m = re.search(r"\bcompileSdk(?:Version)?\s*(?:=|\s)\s*(\d+)", txt)
+                      if m:
+                          compile_sdk = int(m.group(1))
+                      mb = re.search(r'\bbuildToolsVersion\s*(?:=|\s)\s*["\']([^"\']+)["\']', txt)
+                      if mb:
+                          build_tools = mb.group(1)
+                      break
+              if not build_tools:
+                  build_tools = f"{compile_sdk}.0.0"
+              return str(compile_sdk), build_tools
+
+          chosen_zip = None
+          project_dir = None
+
+          # 1. Explicit manual zip input
+          if REQUESTED:
+              req_path = os.path.abspath(REQUESTED)
+              if not os.path.isfile(req_path):
+                  print(f"::error::Requested zip file not found: {REQUESTED}")
+                  sys.exit(1)
+              if not is_android_zip(req_path):
+                  print(f"::error::Requested zip does not contain settings.gradle: {REQUESTED}")
+                  sys.exit(1)
+              chosen_zip = os.path.relpath(req_path, WORKSPACE)
+
+          # 2. Auto-pick most recently committed Android .zip in repo (ZIP takes priority over stale folders)
+          if chosen_zip is None:
+              zips = []
+              base_depth = WORKSPACE.rstrip(os.sep).count(os.sep)
+              for root, dirs, files in os.walk(WORKSPACE):
+                  dirs[:] = [d for d in sorted(dirs) if d not in (".git", "_extracted", "__MACOSX")]
+                  depth = root.rstrip(os.sep).count(os.sep) - base_depth
+                  if depth > 2:
+                      dirs[:] = []
+                      continue
+                  for fn in sorted(files):
+                      if fn.lower().endswith(".zip"):
+                          rel = os.path.relpath(os.path.join(root, fn), WORKSPACE)
+                          if is_ignored_rel(rel):
+                              continue
+                          if is_android_zip(rel):
+                              ts = git_commit_time(rel)
+                              prefers_glass = 1 if "glass" in fn.lower() else 0
+                              zips.append((ts, prefers_glass, depth * -1, rel))
+              if zips:
+                  zips.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+                  print("Android ZIP candidates (newest first):")
+                  for ts, pg, _, rel in zips:
+                      print(f"  - {rel} (commit_ts={ts})")
+                  chosen_zip = zips[0][3]
+
+          if chosen_zip:
+              print(f"Selected ZIP archive: {chosen_zip}")
+              safe_extract(chosen_zip, EXTRACT_ROOT)
+              project_dir = find_settings_root(EXTRACT_ROOT, max_depth=4)
+              if not project_dir:
+                  print(f"::error::Extracted {chosen_zip} but could not locate settings.gradle.")
+                  sys.exit(1)
+          else:
+              # 3. Fallback: build extracted project directory directly from repo
+              print("No Android .zip archive found; searching repository folders...")
+              project_dir = find_settings_root(WORKSPACE, max_depth=3)
+              if not project_dir:
+                  print("::error::No Android .zip or settings.gradle found in repository.")
+                  for item in sorted(os.listdir(WORKSPACE)):
+                      print("  -", item)
+                  sys.exit(1)
+
+          project_dir = os.path.abspath(project_dir)
+          app_gradle_exists = any(
+              os.path.isfile(os.path.join(project_dir, "app", fn))
+              for fn in ("build.gradle", "build.gradle.kts")
+          )
+          if not app_gradle_exists:
+              print(f"::error::Missing app/build.gradle inside {project_dir}")
+              sys.exit(1)
+
+          compile_sdk, build_tools = detect_sdk_versions(project_dir)
+          apk_name = detect_apk_name(project_dir, chosen_zip)
+          ks_path = os.path.join(project_dir, "app", "debug.keystore")
+          if os.path.isfile(ks_path):
+              print(f"Found signing keystore: {ks_path}")
+          else:
+              print("::warning::app/debug.keystore not found; Gradle will use its default debug key.")
+
+          write_output("project_dir", project_dir)
+          write_output("apk_name", apk_name)
+          write_output("compile_sdk", compile_sdk)
+          write_output("build_tools", build_tools)
+          write_output("source_mode", "zip" if chosen_zip else "folder")
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure preinstalled Android SDK
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+          COMPILE_SDK: ${{ steps.locate.outputs.compile_sdk }}
+          BUILD_TOOLS: ${{ steps.locate.outputs.build_tools }}
+        run: |
+          set -euo pipefail
+
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory not found at $SDK_DIR"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_DIR"/cmdline-tools/*/bin/sdkmanager \
+            "$SDK_DIR/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+
+          if [ -n "$SDKMANAGER" ]; then
+            echo "Using sdkmanager: $SDKMANAGER"
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            set -o pipefail
+
+            MISSING_PKGS=()
+            if [ ! -d "$SDK_DIR/platform-tools" ]; then
+              MISSING_PKGS+=("platform-tools")
+            fi
+            if [ ! -d "$SDK_DIR/platforms/android-${COMPILE_SDK}" ]; then
+              MISSING_PKGS+=("platforms;android-${COMPILE_SDK}")
+            fi
+            if [ ! -d "$SDK_DIR/build-tools/${BUILD_TOOLS}" ]; then
+              MISSING_PKGS+=("build-tools;${BUILD_TOOLS}")
+            fi
+
+            if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+              echo "Installing missing SDK components: ${MISSING_PKGS[*]}"
+              "$SDKMANAGER" --install "${MISSING_PKGS[@]}"
+            else
+              echo "Required SDK components (android-${COMPILE_SDK}, build-tools ${BUILD_TOOLS}) are already installed."
+            fi
+          else
+            echo "::warning::sdkmanager not found; relying on preinstalled SDK components."
+          fi
+
+          if [ ! -d "$SDK_DIR/platforms/android-${COMPILE_SDK}" ]; then
+            echo "::error::Missing Android platform android-${COMPILE_SDK} in $SDK_DIR/platforms"
+            ls -la "$SDK_DIR/platforms" || true
+            exit 1
+          fi
+
+          printf 'sdk.dir=%s\n' "$SDK_DIR" > "$PROJECT_DIR/local.properties"
+          echo "Configured local.properties -> sdk.dir=$SDK_DIR"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        env:
+          APK_NAME: ${{ steps.locate.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -f "gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Using project Gradle wrapper (./gradlew)"
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            echo "No Gradle wrapper JAR found; using Gradle 8.7"
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+          APK_PATH=$(find app/build/outputs/apk/debug -name "*.apk" -type f -print | sort | head -n 1 || true)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::APK output not found under app/build/outputs/apk/debug"
+            find app/build -maxdepth 5 2>/dev/null || true
+            exit 1
+          fi
+
+          OUT_APK="$GITHUB_WORKSPACE/${APK_NAME}.apk"
+          cp "$APK_PATH" "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XtremeRemote-apk
+          path: ${{ steps.locate.outputs.apk_name }}.apk
+          if-no-files-found: error
+          retention-days: 30
